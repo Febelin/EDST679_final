@@ -107,12 +107,3 @@ parsed to numbers, relative timestamps (`3 months ago`) become `age_days`, and
 reply threads are reconstructed from the id structure.
 
 ---
-
-## Data protection
-
-**This repository is private, and needs to stay private.**
-
-The raw files contain YouTube author display names, channel ids and the full
-text of public comments. That is personal data about identifiable people who did
-not consent to being studied. It is included here only so this analysis can be
-verified.
