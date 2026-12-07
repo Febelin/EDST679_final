@@ -116,8 +116,3 @@ The raw files contain YouTube author display names, channel ids and the full
 text of public comments. That is personal data about identifiable people who did
 not consent to being studied. It is included here only so this analysis can be
 verified.
-
-Please do not redistribute it, publish it, or make this repository public. Doing
-so would expose the data permanently — GitHub history keeps files even after a
-later commit deletes them, so making the repository public and then removing the
-data would not undo it.
