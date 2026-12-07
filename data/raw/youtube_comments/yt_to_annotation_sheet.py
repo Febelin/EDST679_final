@@ -1,22 +1,5 @@
 #!/usr/bin/env python3
 """Convert a youtube-comment-downloader JSONL dump into ANNOTATION_SHEET format.
-
-The Reddit sheet's unit is one submission plus its whole comment tree, so a
-YouTube video maps onto exactly one thread: the video is the POST row, every
-top-level comment sits at depth 0, and every reply at depth 1.  YouTube allows
-only one level of nesting, so depth never exceeds 1 - unlike the Reddit corpus,
-which reaches depth 7.
-
-Columns are ANNOTATION_SHEET's, in its order, including the legacy `C_inferred`
-spelling (schema.LEGACY_RENAMES maps it to C_other on load, so the harness reads
-this file without a shim).  The 23 coding columns are left empty for the coder.
-
-YouTube carries four fields the Reddit schema has nowhere to put - votes, time,
-author and channel.  Dropping them would cost the reach proxy and the per-thread
-date that RESEARCH_PLAN asks for, so they go to a sidecar keyed by comment_id
-rather than into the sheet, which keeps the sheet byte-compatible with the
-Reddit one.
-
     python3 youtube_comments/yt_to_annotation_sheet.py <dump.json> [--video-title "..."]
 """
 import argparse
