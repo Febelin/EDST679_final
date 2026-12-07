@@ -91,8 +91,9 @@ the rendered document. Running it cannot overwrite the committed outputs.
 
 ## The data
 
-Comments scraped from one YouTube video (`osxr7xSxsGo`, on civilian police
-investigations) around 7 July 2026, using the Python script included here.
+Comments scraped from one YouTube video (`osxr7xSxsGo`), a news investigation
+into surveillance pricing, around 7 July 2026, using the Python script
+included here.
 
 | File | Rows | Role |
 | --- | --- | --- |

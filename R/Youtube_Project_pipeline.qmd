@@ -74,7 +74,7 @@ set.seed(679)
 
 ## Step 1： Read and clean the raw data.
 
-The raw data comes from YouTube videos（`osxr7xSxsGo`） on the topic of civilian police investigations, which I scraped around July 7, 2026, using Python.
+The raw data comes from a YouTube video（`osxr7xSxsGo`） on the topic of surveillance pricing, which I scraped around July 7, 2026, using Python.
 
 The raw data records each comment, and the annotations also come from the same script, used to complement the parent comments.
 
