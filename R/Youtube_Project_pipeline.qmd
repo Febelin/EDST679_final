@@ -1,0 +1,641 @@
+---
+title: "YouTube common engagement prediction"
+author: "Febe Lin"
+date: today
+format:
+  html:
+    toc: true
+    toc-depth: 3
+    code-fold: true
+    code-summary: "Check for R code"
+    number-sections: true
+    theme: cosmo
+    embed-resources: true
+knitr:
+  opts_chunk:
+    dev: ragg_png
+    dpi: 200
+execute:
+  echo: true
+  warning: false
+  message: false
+editor: 
+  markdown: 
+    wrap: sentence
+---
+
+------------------------------------------------------------------------
+
+## Research Problem
+
+This project predicts whether a YouTube comment receives any engagement, which I define as getting at least one like.
+Like counts are highly right-skewed.
+A small number of comments receive many likes and pull up the average.
+I therefore frame the prediction as a binary classification task based on whether a comment receives at least one like.
+
+I focus on what happens within the comment section.
+Whether a comment gets liked may depend on what it says, and where it appears.
+Using the same dataset, I compare how well features related to comment content and position predict whether a comment receives a like.
+
+------------------------------------------------------------------------
+
+## Environment preparations
+
+```{r setup}
+
+suppressPackageStartupMessages({
+  library(jsonlite)    
+  library(dplyr)       
+  library(stringr)     
+  library(stringi)     
+  library(readr)       
+  library(tidyr)      
+  library(syuzhet)     
+  library(caret)       
+  library(glmnet)     
+  library(gbm)         
+  library(rpart)       
+  library(rpart.plot)  
+  library(ggplot2)     
+  library(knitr)       
+})
+
+# Use Clockwork Opus 5.5 rewrite these code.
+
+ROOT <- if (dir.exists("data/raw")) "." else ".."
+RAW_JSON <- file.path(ROOT, "data/raw/youtube_comments/osxr7xSxsGo_comments.json")
+RAW_ANNO <- file.path(ROOT, "data/raw/youtube_comments/osxr7xSxsGo_ANNOTATION_SHEET.csv")
+
+stopifnot(file.exists(RAW_JSON), file.exists(RAW_ANNO))
+set.seed(679)
+```
+
+------------------------------------------------------------------------
+
+## Step 1： Read and clean the raw data.
+
+The raw data comes from YouTube videos（`osxr7xSxsGo`） on the topic of civilian police investigations, which I scraped around July 7, 2026, using Python.
+
+The raw data records each comment, and the annotations also come from the same script, used to complement the parent comments.
+
+1.  Deduplicated by using the common ID, which is the CID.
+2.  Turned the 1.2k text into a number (I used `votes_n`).
+3.  Converted the relative timestamp, like "3 months ago," into how many days this comment has existed, used `age_days`.
+4.  Reconstructed the structures of the threads.
+
+```{r clean-data}
+
+raw <- stream_in(file(RAW_JSON), verbose = FALSE)
+dat <- raw %>% distinct(cid, .keep_all = TRUE)
+
+parse_count <- function(x) {
+  x <- str_trim(as.character(x))
+  x[is.na(x) | x == ""] <- "0"
+  mult <- case_when(
+    str_detect(x, "K$") ~ 1e3,
+    str_detect(x, "M$") ~ 1e6,
+    TRUE                ~ 1
+  )
+  as.numeric(str_remove(x, "[KM]$")) * mult
+}
+
+
+unit_days <- c(second = 1/86400, minute = 1/1440, hour = 1/24,
+               day = 1, week = 7, month = 30.44, year = 365.25)
+
+dat <- dat %>%
+  mutate(
+    votes_n    = parse_count(votes),
+    time_clean = str_trim(str_remove(time, fixed(" (edited)"))),
+    age_days   = as.numeric(str_extract(time_clean, "^\\d+")) *
+                 unit_days[str_extract(time_clean, "(second|minute|hour|day|week|month|year)")],
+    is_reply   = as.integer(reply),
+    parent_cid = if_else(is_reply == 1L, str_extract(cid, "^[^.]+"), cid),
+    any_engagement = factor(if_else(votes_n >= 1, "yes", "no"), levels = c("yes", "no"))
+  )
+
+# 4. Reconstructed the structures of the threads
+thread_sizes <- dat %>%
+  filter(is_reply == 1L) %>%
+  count(parent_cid, name = "thread_size")
+
+anno <- read_csv(RAW_ANNO, show_col_types = FALSE) %>%
+  filter(row_type == "COMMENT") %>%
+  select(cid = comment_id, parent_text) %>%
+  distinct(cid, .keep_all = TRUE)
+
+clean_df <- dat %>%
+  left_join(thread_sizes, by = "parent_cid") %>%
+  left_join(anno, by = "cid") %>%
+  mutate(
+    thread_size = replace_na(thread_size, 0L),
+    parent_text = if_else(is_reply == 1L, parent_text, NA_character_)
+  ) %>%
+  select(cid, parent_cid, channel, text, parent_text,
+         any_engagement, votes_n, is_reply, thread_size, age_days)
+```
+
+### The scales of samples and common structure.
+
+```{r, echo=FALSE}
+
+fmt_n <- function(x) formatC(x, format = "d", big.mark = ",")
+fmt_pct <- function(x) sprintf("%.1f%%", 100 * x)
+is_blank <- function(x) is.na(x) | str_trim(x) == ""
+
+top_comments <- filter(clean_df, is_reply == 0L)
+reply_comments <- filter(clean_df, is_reply == 1L)
+observed_channels <- clean_df %>%
+  filter(!is_blank(channel)) %>%
+  count(channel, name = "comments")
+
+tibble(
+  Item = c("Raw records", "Duplicate records removed", "Comments after dedup",
+           "Top-level comments", "Replies", "Threads",
+           "Threads with replies in sample", "Top-level comments with replies",
+           "Distinct channel IDs", "Channel IDs with more than one comment"),
+  Count = fmt_n(c(nrow(raw), nrow(raw) - nrow(clean_df), nrow(clean_df),
+                  nrow(top_comments), nrow(reply_comments), n_distinct(clean_df$parent_cid),
+                  nrow(thread_sizes), sum(top_comments$thread_size > 0),
+                  nrow(observed_channels), sum(observed_channels$comments > 1))),
+  Share = c("—", fmt_pct(1 - nrow(clean_df) / nrow(raw)), "—",
+            fmt_pct(nrow(top_comments) / nrow(clean_df)),
+            fmt_pct(nrow(reply_comments) / nrow(clean_df)), "—", "—",
+            fmt_pct(mean(top_comments$thread_size > 0)), "—",
+            fmt_pct(mean(observed_channels$comments > 1)))
+) %>% kable(caption = "Sample size, thread structure and commenting channels")
+```
+
+### The distributions of likes and prediction object
+
+```{r, echo=FALSE}
+
+like_summary <- bind_rows(
+  mutate(clean_df, group = "All comments"),
+  mutate(clean_df, group = if_else(is_reply == 1L, "Replies", "Top-level"))
+) %>%
+  group_by(Group = factor(group, levels = c("All comments", "Top-level", "Replies"))) %>%
+  summarise(
+    Comments            = n(),
+    `Zero likes`        = sum(votes_n == 0),
+    `At least one like` = sum(votes_n >= 1),
+    `Like rate`         = fmt_pct(mean(votes_n >= 1)),
+    `Mean likes`        = mean(votes_n),
+    Median              = median(votes_n),
+    P90                 = quantile(votes_n, 0.90),
+    Max                 = max(votes_n),
+    .groups = "drop"
+  )
+
+kable(like_summary, digits = 2, format.args = list(big.mark = ","),
+      caption = "Like distribution overall and by comment type")
+```
+
+```{r plot-like-distribution, echo=FALSE, fig.width=8, fig.height=3.5, fig.cap="Like distribution for top-level comments and replies", fig.alt="Grouped bar chart comparing top-level comments and replies across like bands of 0, 1, 2-4, 5-9 and 10 or more."}
+
+like_bands <- clean_df %>%
+  mutate(
+    type = if_else(is_reply == 1L, "Reply", "Top-level"),
+    likes = cut(votes_n, breaks = c(-Inf, 0, 1, 4, 9, Inf),
+                labels = c("0", "1", "2-4", "5-9", "10+"))
+  ) %>%
+  count(type, likes, .drop = FALSE) %>%
+  group_by(type) %>%
+  mutate(share = n / sum(n)) %>%
+  ungroup()
+
+ggplot(like_bands, aes(likes, share, fill = type)) +
+  geom_col(position = "dodge", width = 0.7) +
+  scale_y_continuous(labels = function(x) sprintf("%.0f%%", 100 * x)) +
+  scale_fill_manual(values = c("Top-level" = "#2a78d6", "Reply" = "#eb6834")) +
+  labs(title = "Share of Comments by Like Count",
+       x = "Likes received", y = "Share within group", fill = NULL) +
+  theme_minimal(base_size = 12) +
+  theme(legend.position = "top")
+```
+
+### Check the qualities of the dataset.
+
+```{r describe-quality, echo=FALSE}
+
+#Verify the data integrity of the entire machine learning dataset.
+
+age_labels <- dat %>%
+  filter(!is.na(age_days)) %>%
+  count(time_clean, age_days, sort = TRUE)
+
+
+tibble(
+  Check = c("Empty comment text", "Empty channel ID", "Empty raw like field",
+            "Relative time not convertible", "Reply with empty parent text",
+            "Reply whose thread root is absent from the sample"),
+  Count = fmt_n(c(sum(is_blank(clean_df$text)), sum(is_blank(clean_df$channel)),
+                  sum(is_blank(dat$votes)), sum(is.na(clean_df$age_days)),
+                  sum(is_blank(reply_comments$parent_text)),
+                  sum(!reply_comments$parent_cid %in% top_comments$cid))),
+  Scope = c(rep("All deduplicated comments", 4), rep("Replies only", 2))
+) %>% kable(caption = "Field availability after cleaning, plus blank checks on the raw like field")
+```
+
+------------------------------------------------------------------------
+
+##  Step 2: There are 12 core structural features in total.
+
+I selected 12 core features: 6 structural or temporal features, and 6 content features.
+
+Structural and temporal features (6) 
+  1.is_reply: Indicates whether the comment is a reply (1 = reply, 0 = top-level comment).
+  2.parent_thread_size: Number of replies in the thread.Set this value to 0 for top-level comments to prevent data leakage from using replies received after posting to predict likes.
+  3.reply_position: The reply’s position within its thread.
+  Set to 0 for top-level comments.
+  4.parent_word_count: Number of words in the parent comment. Set to 0 for top-level comments.
+  5.user_comment_count: Total number of comments the same account posted on the video.
+  6.age_days:Approximate number of days since the comment was posted.
+
+Text content features (6) 
+  7.word_count: Number of words in the comment.
+  8.char_count: Total number of characters in the comment.
+  9.exclamation_count: Number of exclamation marks (!).
+  10.question_count: Number of question marks (?).
+  11.emoji_count: Number of emojis.
+  12.sentiment_valence: Total sentiment score calculated using syuzhet.
+  Positive values indicate more positive sentiment, and negative values indicate more negative sentiment.
+
+```{r}
+#The regular expression parts were all written using the Claude 5 Opus model.
+tokenize_words <- function(x) stri_extract_all_regex(x, "[\\p{L}][\\p{L}'\\-]*")
+EMOJI_RX <- "[\\x{1F300}-\\x{1FAFF}\\x{1F000}-\\x{1F2FF}\\x{2600}-\\x{27BF}]"
+
+
+toks <- tokenize_words(clean_df$text)
+wc   <- lengths(toks); wc[is.na(toks)] <- 0L
+ptoks <- tokenize_words(clean_df$parent_text)
+pwc   <- lengths(ptoks); pwc[is.na(ptoks) | is.na(clean_df$parent_text)] <- 0L
+
+clean_df$.row <- seq_len(nrow(clean_df))
+pos_df <- clean_df %>%
+  filter(is_reply == 1L) %>%
+  group_by(parent_cid) %>%
+  arrange(.row, .by_group = TRUE) %>%
+  mutate(reply_position = row_number()) %>%
+  ungroup() %>%
+  select(cid, reply_position)
+
+
+user_df <- clean_df %>% count(channel, name = "user_comment_count")
+
+# Used Claude 5 Opus model to rewrite and debug
+model_df <- clean_df %>%
+  left_join(pos_df, by = "cid") %>%
+  left_join(user_df, by = "channel") %>%
+  transmute(
+    cid,
+    parent_cid,
+    any_engagement,
+    is_reply,
+    parent_thread_size = if_else(is_reply == 1L, thread_size, 0L),  
+    reply_position     = replace_na(reply_position, 0L),
+    parent_word_count  = as.integer(pwc),
+    user_comment_count,
+    age_days,
+    word_count         = as.integer(wc),
+    char_count         = stri_length(text),
+    exclamation_count  = stri_count_fixed(text, "!"),
+    question_count     = stri_count_fixed(text, "?"),
+    emoji_count        = stri_count_regex(text, EMOJI_RX),
+    sentiment_valence  = get_sentiment(text, method = "syuzhet")
+  )
+
+feature_cols <- setdiff(names(model_df), c("cid", "parent_cid", "any_engagement"))
+structure_cols <- c("is_reply", "parent_thread_size", "reply_position",
+                    "parent_word_count", "user_comment_count", "age_days")
+text_cols <- setdiff(feature_cols, structure_cols)
+stopifnot(!anyNA(model_df[feature_cols]))
+
+cat("Features:", length(feature_cols), "| Rows:", nrow(model_df), "\n")
+
+```
+
+### Text length and the distribution of modeling variables
+
+```{r, echo=FALSE}
+
+model_df %>%
+  mutate(`Comment type` = if_else(is_reply == 1L, "Reply", "Top-level")) %>%
+  group_by(`Comment type`) %>%
+  summarise(
+    `Median word count` = median(word_count),
+    `Median char count` = median(char_count),
+    `P90 char count`    = quantile(char_count, 0.90),
+    `Max char count`    = max(char_count),
+    `Share with emoji`  = fmt_pct(mean(emoji_count > 0)),
+    .groups = "drop"
+  ) %>%
+  kable(digits = 2, format.args = list(big.mark = ","),
+        caption = "Text length and emoji use, top-level comments versus replies")
+
+model_df %>%
+  select(all_of(feature_cols)) %>%
+  pivot_longer(everything(), names_to = "variable", values_to = "value") %>%
+  group_by(Variable = factor(variable, levels = feature_cols)) %>%
+  summarise(
+    Mean     = mean(value),
+    SD       = sd(value),
+    Min      = min(value),
+    P25      = quantile(value, 0.25),
+    Median   = median(value),
+    P75      = quantile(value, 0.75),
+    Max      = max(value),
+    `% zero` = fmt_pct(mean(value == 0)),
+    .groups = "drop"
+  ) %>%
+  kable(digits = 2, format.args = list(big.mark = ","),
+        caption = "Descriptive statistics for the 12 modelling variables (all deduplicated comments)")
+```
+
+------------------------------------------------------------------------
+
+## Step 3: Split the dataset and test set based on threads.
+
+```{r}
+set.seed(679)
+
+all_threads  <- unique(model_df$parent_cid)
+test_threads <- sample(all_threads, size = round(0.20 * length(all_threads)))
+
+train_df <- model_df %>% filter(!(parent_cid %in% test_threads))
+test_df  <- model_df %>% filter(parent_cid %in% test_threads)
+
+cv_folds <- groupKFold(train_df$parent_cid, k = 10)
+cv_summary <- function(data, lev = NULL, model = NULL) {
+  c(mnLogLoss(data, lev, model), twoClassSummary(data, lev, model))
+}
+
+
+ctrl <- trainControl(
+  method          = "cv",
+  index           = cv_folds,
+  classProbs      = TRUE,
+  summaryFunction = cv_summary,
+  savePredictions = "final"
+)
+
+tibble(
+  Dataset             = c("Train", "Test"),
+  Threads             = c(n_distinct(train_df$parent_cid), n_distinct(test_df$parent_cid)),
+  Comments            = c(nrow(train_df), nrow(test_df)),
+  `Share of comments` = fmt_pct(c(nrow(train_df), nrow(test_df)) / nrow(model_df)),
+  `Like rate`         = fmt_pct(c(mean(train_df$any_engagement == "yes"),
+                                  mean(test_df$any_engagement == "yes")))
+) %>% kable(caption = "Thread-level 80/20 split")
+```
+
+------------------------------------------------------------------------
+
+## Step 4: Train three classic machine learning models and compare them against the baseline
+
+```{r}
+# The entire codebase was debugged and reorganized using Claude 5 Opus.
+
+form <- as.formula(paste("any_engagement ~", paste(feature_cols, collapse = " + ")))
+
+# 1. Regularized logistic regression
+set.seed(679)
+glmnet_grid <- expand.grid(
+  alpha  = seq(0, 1, by = 0.1),                
+  lambda = 10^seq(-4, -1, length.out = 29)    
+)
+fit_glmnet <- train(
+  form, data = train_df,
+  method = "glmnet", family = "binomial",
+  preProcess = c("center", "scale"),
+  tuneGrid = glmnet_grid,
+  trControl = ctrl, metric = "logLoss"
+)
+
+# 2. Decision tree
+set.seed(679)
+cp_grid <- 10^seq(-4, -1.5, length.out = 15)
+fit_tree <- train(
+  form, data = train_df, method = "rpart",
+  tuneGrid = data.frame(cp = cp_grid),
+  trControl = ctrl, metric = "logLoss"
+)
+
+# 3. Gradient boosting
+set.seed(679)
+gbm_grid <- expand.grid(
+  n.trees = c(50L, 100L, 200L),
+  interaction.depth = 1:3,
+  shrinkage = c(0.03, 0.1),
+  n.minobsinnode = 20L
+)
+fit_gbm <- train(
+  form, data = train_df, method = "gbm", tuneGrid = gbm_grid,
+  trControl = ctrl, metric = "logLoss", verbose = FALSE
+)
+```
+
+### Tuning parameters
+
+#### Regularized logistic regression: penalty type and strength
+
+```{r plot-glmnet-tuning, fig.width=9, fig.height=3.7}
+
+glmnet_tuning <- fit_glmnet$results %>%
+  mutate(
+    penalty = case_when(alpha == 0 ~ "Ridge", alpha == 1 ~ "Lasso",
+                        TRUE ~ "Elastic Net"),
+    penalty = factor(penalty, levels = c("Ridge", "Lasso", "Elastic Net"))
+  )
+glmnet_best_by_penalty <- glmnet_tuning %>%
+  group_by(penalty) %>%
+  slice_min(logLoss, n = 1, with_ties = FALSE) %>%
+  ungroup()
+
+single_penalty <- filter(glmnet_tuning, penalty != "Elastic Net")
+mixed_penalty <- filter(glmnet_tuning, penalty == "Elastic Net")
+
+ggplot(glmnet_tuning, aes(lambda, logLoss)) +
+  geom_line(data = single_penalty, colour = "#2864a5", linewidth = 0.6) +
+  geom_point(data = single_penalty, colour = "#2864a5", shape = 21,
+             fill = "white", size = 1.5, stroke = 0.45) +
+  geom_line(data = mixed_penalty, aes(colour = factor(alpha)), linewidth = 0.55) +
+  geom_point(data = mixed_penalty, aes(colour = factor(alpha)), size = 0.85,
+             show.legend = FALSE) +
+  geom_point(data = glmnet_best_by_penalty, shape = 23, size = 3.2,
+             fill = "#ffd678", colour = "#263346", stroke = 0.65) +
+  geom_label(
+    data = glmnet_best_by_penalty,
+    aes(label = sprintf("Best λ: %.3g", lambda)),
+    nudge_y = 0.0038, hjust = "inward", size = 2.9,
+    fill = "white", colour = "#263346", linewidth = 0.2
+  ) +
+  facet_wrap(vars(penalty), nrow = 1) +
+  scale_x_log10(breaks = 10^(-4:-1), labels = scales::label_log()) +
+  scale_colour_viridis_d(end = 0.85) +
+  labs(x = "Lambda (log scale)", y = "Mean CV LogLoss", colour = "Elastic Net alpha") +
+  guides(colour = guide_legend(nrow = 1, theme = theme(legend.key.width = grid::unit(12, "pt")))) +
+  theme_minimal(base_size = 12) +
+  theme(legend.position = "top", legend.text = element_text(size = 9),
+        strip.text = element_text(face = "bold"),
+        panel.grid.minor = element_blank(), panel.spacing.x = grid::unit(14, "pt"))
+```
+
+
+#### Decision tree pruning strength
+
+```{r plot-tree-tuning, fig.width=6.6, fig.height=3.1}
+
+tree_tuning <- fit_tree$results
+ggplot(tree_tuning, aes(cp, logLoss)) +
+  geom_line(colour = "#8050a0") +
+  geom_point(colour = "#8050a0", size = 2) +
+  geom_point(data = filter(tree_tuning, cp == fit_tree$bestTune$cp),
+             shape = 23, size = 3.7, fill = "white") +
+  scale_x_log10() +
+  labs(x = "Pruning parameter cp (log scale)", y = "Mean CV LogLoss") +
+  theme_minimal(base_size = 12)
+
+```
+
+#### Number of gradient boosted trees, depth, and learning rate
+
+```{r plot-gbm-tuning, fig.width=7.6, fig.height=3.5}
+gbm_tuning <- fit_gbm$results %>%
+  mutate(
+    Depth = factor(interaction.depth),
+    Learning_rate = paste("Learning rate", shrinkage),
+    Selected = n.trees == fit_gbm$bestTune$n.trees &
+      interaction.depth == fit_gbm$bestTune$interaction.depth &
+      shrinkage == fit_gbm$bestTune$shrinkage
+  )
+
+ggplot(gbm_tuning, aes(n.trees, logLoss, colour = Depth)) +
+  geom_line() +
+  geom_point(size = 2) +
+  geom_point(data = filter(gbm_tuning, Selected), shape = 23, size = 3.7,
+             fill = "white", show.legend = FALSE) +
+  facet_wrap(vars(Learning_rate)) +
+  scale_x_continuous(breaks = unique(gbm_grid$n.trees)) +
+  labs(x = "Number of trees", y = "Mean CV LogLoss") +
+  theme_minimal(base_size = 12) +
+  theme(legend.position = "top")
+```
+
+
+## Step 5: Evaluate and visualize on the test set.
+
+### Summary table of test set results
+
+```{r eval-test}
+# One scoring helper: LogLoss, ROC-AUC and accuracy at the default 0.5 cut-off
+score_on_test <- function(p_yes, obs, label) {
+  pred <- factor(ifelse(p_yes >= 0.5, "yes", "no"), levels = c("yes", "no"))
+  df   <- data.frame(obs = obs, pred = pred, yes = p_yes, no = 1 - p_yes)
+  s    <- cv_summary(df, lev = c("yes", "no"))
+  tibble(
+    Model        = label,
+    Test_LogLoss = round(s[["logLoss"]], 4),
+    Test_AUC     = round(s[["ROC"]], 4),
+    Accuracy     = sprintf("%.1f%%", 100 * mean(pred == obs))
+  )
+}
+
+base_rate <- mean(train_df$any_engagement == "yes")
+obs_test  <- test_df$any_engagement
+p_glmnet  <- predict(fit_glmnet, newdata = test_df, type = "prob")$yes
+p_tree    <- predict(fit_tree,   newdata = test_df, type = "prob")$yes
+p_gbm     <- predict(fit_gbm,    newdata = test_df, type = "prob")$yes
+
+results_tbl <- bind_rows(
+  score_on_test(rep(base_rate, nrow(test_df)), obs_test, "0 Benchmark (base rate)"),
+  score_on_test(p_glmnet, obs_test, "1 Regularized Logistic (glmnet)"),
+  score_on_test(p_tree,   obs_test, "2 Decision Tree (rpart)"),
+  score_on_test(p_gbm,    obs_test, "3 Gradient Boosting (gbm)")
+)
+
+kable(results_tbl,
+      caption = "test performance")
+```
+
+
+### Figure 1: AUC comparison of the three models versus the baseline
+
+```{r plot-auc, fig.width=8, fig.height=4, fig.cap="Held-out ROC-AUC for the three models and the base-rate benchmark.", fig.alt="Horizontal bar chart of test ROC-AUC for four models, with a dashed reference line at 0.5 marking random guessing."}
+
+ggplot(results_tbl, aes(x = reorder(Model, Test_AUC), y = Test_AUC, fill = Model)) +
+  geom_col(width = 0.55, show.legend = FALSE) +
+  geom_hline(yintercept = 0.5, linetype = "dashed", color = "grey40") +
+  geom_text(aes(label = sprintf("%.3f", Test_AUC)), hjust = -0.15, size = 4) +
+  coord_flip(ylim = c(0, 0.85)) +
+  labs(
+    title = "Test Set ROC-AUC Comparison (Higher is Better)",
+    subtitle = "Dashed line at 0.5 = random guess baseline",
+    x = NULL, y = "Test ROC-AUC"
+  ) +
+  theme_minimal(base_size = 12)
+```
+
+### Figure 2: How does the decision tree break down the reviews？
+
+```{r plot-tree, fig.width=9, fig.height=5.5, fig.cap="Structure of the selected decision tree. Each node shows the predicted class, the share of each class, and the share of comments reaching that node.", fig.alt="Decision tree diagram whose splits are read in the original units of the features, such as number of replies in the thread and comment age in days."}
+rpart.plot(
+  fit_tree$finalModel,
+  type = 2, extra = 104, under = TRUE,
+  box.palette = "BuOr",
+  main = "Simplified Decision Tree"
+)
+```
+
+### Figure 3: Feature importance ranking
+
+```{r plot-imp, fig.width=8, fig.height=4.5, fig.cap="Share of total decision-tree variable importance, split into structure-and-timing features and text-content features.", fig.alt="Horizontal bar chart of variable importance share, with bars coloured by whether the feature describes structure and timing or text content."}
+vi <- fit_tree$finalModel$variable.importance
+imp_df <- tibble(
+  feature = names(vi),
+  share = 100 * as.numeric(vi) / sum(vi),
+  category = if_else(feature %in% structure_cols, "Structure & Time", "Text Content")
+)
+
+ggplot(imp_df, aes(x = reorder(feature, share), y = share, fill = category)) +
+  geom_col(width = 0.65) +
+  geom_text(aes(label = sprintf("%.1f%%", share)), hjust = -0.15, size = 3.5) +
+  coord_flip(ylim = c(0, max(imp_df$share) * 1.15)) +
+  scale_fill_manual(values = c("Structure & Time" = "#2a78d6", "Text Content" = "#eb6834")) +
+  labs(
+    title = "Decision Tree Feature Importance Share",
+    x = NULL, y = "Importance Share (%)", fill = NULL
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(legend.position = "top")
+```
+
+### Figure 4: Use the Feature Block method to evaluate feature importance.
+
+```{r compare-feature-groups}
+fit_feature_block <- function(columns) {
+  set.seed(679)
+  train(
+    reformulate(columns, response = "any_engagement"),
+    data = train_df, method = "glmnet", family = "binomial",
+    preProcess = c("center", "scale"), tuneGrid = fit_glmnet$bestTune,
+    trControl = ctrl, metric = "logLoss"
+  )
+}
+
+fit_structure <- fit_feature_block(structure_cols)
+fit_text <- fit_feature_block(text_cols)
+p_structure   <- predict(fit_structure, newdata = test_df, type = "prob")$yes
+p_text        <- predict(fit_text,      newdata = test_df, type = "prob")$yes
+
+block_results <- bind_rows(
+  score_on_test(rep(base_rate, nrow(test_df)), obs_test, "Base rate benchmark"),
+  score_on_test(p_structure, obs_test, "Structure & time only"),
+  score_on_test(p_text,      obs_test, "Text only"),
+  score_on_test(p_glmnet,       obs_test, "All features")
+)
+
+kable(block_results, caption = "Feature blocks compared under the same logistic regression")
+```
+
